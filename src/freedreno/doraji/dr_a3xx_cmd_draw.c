@@ -1390,8 +1390,13 @@ dr_a3xx_draw_state(struct dr_cmd_buffer *cmd, bool indexed)
    if (!cmd->state.shaders[MESA_SHADER_VERTEX] || !cmd->state.render.active)
       return false;
    if (!cmd->state.dirty && BITSET_IS_EMPTY(dyn->dirty) &&
-       indexed == cmd->state.indexed)
+       indexed == cmd->state.indexed) {
+      /* A330.1 hangs in draws one after the other, without the wait that a
+       * change of the state has
+       */
+      dr_a3xx_wfi(cs);
       return true;
+   }
 
    /* without attachments it is the pipeline that tells the samples */
    struct dr_render_state *r = &cmd->state.render;
@@ -1535,6 +1540,8 @@ dr_a3xx_draw_view(struct dr_cmd_buffer *cmd, bool indexed, uint32_t count,
       n = MIN3(instances - done, DR_A3XX_DRAW_INSTANCES,
                dr_a3xx_emit_instanced(cmd, first_instance + done));
 
+      if (done)
+         dr_a3xx_wfi(cs);
       dr_a3xx_emit_vs_params(cs, vs, draw_id, vertex_base,
                              first_instance + done, indexed,
                              cmd->state.render.view);
