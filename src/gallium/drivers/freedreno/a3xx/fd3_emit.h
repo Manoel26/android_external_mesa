@@ -106,4 +106,13 @@ fd3_emit_cache_flush(struct fd_batch *batch,
                      A3XX_UCHE_CACHE_INVALIDATE1_REG_ENTIRE_CACHE);
 }
 
+/* With 4 samples the GRAS draws in a grid of 4x4 to a pixel. The viewport, the
+ * scissors and the width of the lines are in it, the size of the points not.
+ */
+static inline uint32_t
+fd3_raster_scale(const struct pipe_framebuffer_state *pfb)
+{
+   return pfb->samples > 1 ? 4 : 1;
+}
+
 #endif /* FD3_EMIT_H */

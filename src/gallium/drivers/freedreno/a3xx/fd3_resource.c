@@ -21,7 +21,10 @@ setup_slices(struct fd_resource *rsc, uint32_t alignment,
       struct fdl_slice *slice = fd_resource_slice(rsc, level);
       uint32_t pitch = fdl_pitch(&rsc->layout, level);
       uint32_t height = u_minify(prsc->height0, level);
-      if (rsc->layout.tile_mode) {
+      if (prsc->nr_samples > 1) {
+         height = align(
+            height, util_format_is_depth_or_stencil(prsc->format) ? 32 : 4);
+      } else if (rsc->layout.tile_mode) {
          height = align(height, 4);
          if (prsc->target != PIPE_TEXTURE_CUBE)
             height = util_next_power_of_two(height);
@@ -63,6 +66,12 @@ fd3_layout_resource(struct fd_resource *rsc, enum fd_layout_type type)
    if (type == FD_LAYOUT_UBWC)
       rsc->layout.ubwc = true;
 
+   /* the samples of a texel are one after the other, in tiles of 4x4 texels:
+    * the shaders know it, see fd3_nir_lower_tex_ms()
+    */
+   if (rsc->b.b.nr_samples > 1)
+      rsc->layout.tile_mode = TILE_4X4;
+
    switch (rsc->b.b.target) {
    case PIPE_TEXTURE_3D:
    case PIPE_TEXTURE_1D_ARRAY:
@@ -73,6 +82,10 @@ fd3_layout_resource(struct fd_resource *rsc, enum fd_layout_type type)
       alignment = 1;
       break;
    }
+
+   if (rsc->b.b.nr_samples > 1 &&
+       util_format_is_depth_or_stencil(rsc->b.b.format))
+      alignment = 4096;
 
    return setup_slices(rsc, alignment, rsc->b.b.format);
 }

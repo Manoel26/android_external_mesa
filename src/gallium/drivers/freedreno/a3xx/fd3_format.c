@@ -331,6 +331,56 @@ fd3_fs_output_format(enum pipe_format format)
    }
 }
 
+/* The RB hangs with samples in the integers and the SNORM. It is the SP that
+ * converts what the shader writes, the RB takes it as of the UNORM of the same
+ * size as well.
+ */
+enum a3xx_color_fmt
+fd3_msaa_color(enum a3xx_color_fmt color)
+{
+   switch (color) {
+   case RB_R8G8B8A8_SNORM:
+   case RB_R8G8B8A8_UINT:
+   case RB_R8G8B8A8_SINT:
+      return RB_R8G8B8A8_UNORM;
+   case RB_R8G8_SNORM:
+   case RB_R8G8_UINT:
+   case RB_R8G8_SINT:
+      return RB_R8G8_UNORM;
+   case RB_R16_SNORM:
+   case RB_R16_UINT:
+   case RB_R16_SINT:
+      return RB_R16_UNORM;
+   case RB_R16G16_SNORM:
+   case RB_R16G16_UINT:
+   case RB_R16G16_SINT:
+      return RB_R16G16_UNORM;
+   case RB_R16G16B16A16_SNORM:
+   case RB_R16G16B16A16_UINT:
+   case RB_R16G16B16A16_SINT:
+      return RB_R16G16B16A16_UNORM;
+   default:
+      return color;
+   }
+}
+
+/* Not so with channels of 32 bits and with the integers of 10 */
+bool
+fd3_msaa_supported(enum pipe_format format, unsigned samples)
+{
+   if (samples != 4)
+      return false;
+   /* a framebuffer without attachments */
+   if (format == PIPE_FORMAT_NONE)
+      return true;
+   if (util_format_is_depth_or_stencil(format))
+      return true;
+
+   return util_format_get_max_channel_size(format) <= 16 &&
+          !(util_format_is_pure_integer(format) &&
+            util_format_get_max_channel_size(format) == 10);
+}
+
 static inline enum a3xx_tex_swiz
 tex_swiz(unsigned swiz)
 {

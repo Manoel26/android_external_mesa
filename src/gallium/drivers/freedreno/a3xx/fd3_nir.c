@@ -636,3 +636,179 @@ fd3_nir_has_shared_atomics(nir_shader *nir)
 
    return false;
 }
+
+static bool
+is_tex_ms(const nir_tex_instr *tex)
+{
+   return tex->sampler_dim == GLSL_SAMPLER_DIM_MS;
+}
+
+/* Whether the shader asks for the size of a texture with samples */
+bool
+fd3_nir_needs_ms_size(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            const nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (is_tex_ms(tex) && tex->op == nir_texop_txs)
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
+/* The samples of a texel are one after the other, in tiles of 4x4 texels: as
+ * a texture of one sample, 4 times as wide, each row of such a tile is a tile.
+ * Same as dr_a3xx_nir_lower_tex_ms() of doraji.
+ */
+static bool
+lower_tex_ms(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const uint32_t table_vec4 = *(const uint32_t *)data;
+
+   if (!is_tex_ms(tex))
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   if (tex->op == nir_texop_texture_samples) {
+      nir_def_replace(&tex->def, nir_imm_intN_t(b, 4, tex->def.bit_size));
+      return true;
+   }
+
+   if (tex->op == nir_texop_txs) {
+      const int offset =
+         nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
+      nir_def *size = nir_load_const_ir3(
+         b, 1, 32,
+         offset >= 0 ? nir_u2u32(b, tex->src[offset].src.ssa)
+                     : nir_imm_int(b, 0),
+         .base = table_vec4 * 4 + FD3_MS_SIZE_BASE_DW + tex->texture_index);
+      nir_def *comps[3] = {
+         nir_iand_imm(b, size, 0xffff),
+         nir_ushr_imm(b, size, 16),
+      };
+      if (tex->def.num_components > 2)
+         comps[2] = nir_channel(b, load_tex_size(b, tex), 2);
+      nir_def_replace(&tex->def,
+                      nir_u2uN(b, nir_vec(b, comps, tex->def.num_components),
+                               tex->def.bit_size));
+      return true;
+   }
+
+   if (tex->op != nir_texop_txf_ms)
+      return false;
+
+   const int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   nir_def *coord = nir_i2i32(b, tex->src[c].src.ssa);
+   nir_def *sample =
+      nir_i2i32(b, nir_steal_tex_src(tex, nir_tex_src_ms_index));
+   nir_def *x = nir_channel(b, coord, 0);
+   nir_def *y = nir_channel(b, coord, 1);
+   nir_def *layer = tex->is_array ? nir_channel(b, coord, 2)
+                                  : nir_imm_int(b, 0);
+
+   /* 16 to a tile of 4x4 texels, then one to a row, then the sample */
+   nir_def *sx = nir_ishl_imm(b, nir_iand_imm(b, x, ~3), 2);
+   sx = nir_iadd(b, sx, nir_ishl_imm(b, nir_iand_imm(b, y, 3), 2));
+   sx = nir_iadd(b, sx, sample);
+   nir_def *sy =
+      nir_iadd(b, nir_iand_imm(b, y, ~3), nir_iand_imm(b, x, 3));
+
+   const int c2 = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   nir_src_rewrite(&tex->src[c2].src, nir_vec3(b, sx, sy, layer));
+   nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_int(b, 0));
+   tex->op = nir_texop_txf;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->is_array = true;
+   tex->coord_components = 3;
+   return true;
+}
+
+bool
+fd3_nir_lower_tex_ms(nir_shader *nir, uint32_t table_vec4)
+{
+   return nir_shader_tex_pass(nir, lower_tex_ms, nir_metadata_control_flow,
+                              &table_vec4);
+}
+
+/* The least of the coordinates of the three vertices, times 1/w */
+static nir_def *
+min_barycentric(nir_builder *b, nir_def *ijw)
+{
+   nir_def *i = nir_channel(b, ijw, 0), *j = nir_channel(b, ijw, 1);
+   nir_def *k = nir_fsub(b, nir_fsub(b, nir_channel(b, ijw, 2), i), j);
+
+   return nir_fmin(b, nir_fmin(b, i, j), k);
+}
+
+/* a3xx gives no coordinates at the centroids, whatever is turned on for them:
+ * those at the center if it is in the primitive, as it is without samples, or
+ * at the sample that is the most inside of it. Same as get_centroid() of
+ * doraji.
+ */
+static bool
+lower_centroid(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   /* off the center of the pixel */
+   static const float samples[4][2] = {
+      { -6 / 16.0f, -2 / 16.0f }, { 2 / 16.0f, -6 / 16.0f },
+      { -2 / 16.0f, 6 / 16.0f }, { 6 / 16.0f, 2 / 16.0f },
+   };
+
+   if (intr->intrinsic != nir_intrinsic_load_barycentric_centroid)
+      return false;
+
+   const enum glsl_interp_mode mode = nir_intrinsic_interp_mode(intr);
+
+   /* where all of the quad is */
+   b->cursor = nir_before_impl(b->impl);
+   nir_def *ij = nir_load_barycentric_pixel(b, 32, .interp_mode = mode);
+   nir_def *w = mode == INTERP_MODE_NOPERSPECTIVE
+                   ? nir_imm_float(b, 1.0f)
+                   : nir_channel(b, nir_load_frag_coord(b), 3);
+   nir_def *center = nir_vec3(b, nir_fmul(b, nir_channel(b, ij, 0), w),
+                              nir_fmul(b, nir_channel(b, ij, 1), w), w);
+   nir_def *dx = nir_ddx(b, center), *dy = nir_ddy(b, center);
+   /* or those not covered have no values */
+   b->shader->info.fs.needs_coarse_quad_helper_invocations = true;
+   nir_def *best = NULL, *best_inside = NULL;
+
+   for (uint32_t i = 0; i < ARRAY_SIZE(samples); i++) {
+      nir_def *at = nir_fadd(
+         b, center, nir_fadd(b, nir_fmul_imm(b, dx, samples[i][0]),
+                             nir_fmul_imm(b, dy, samples[i][1])));
+      nir_def *inside = min_barycentric(b, at);
+
+      if (!best) {
+         best = at;
+         best_inside = inside;
+         continue;
+      }
+      nir_def *better = nir_flt(b, best_inside, inside);
+      best = nir_bcsel(b, better, at, best);
+      best_inside = nir_bcsel(b, better, inside, best_inside);
+   }
+
+   nir_def *at_best = nir_fmul(b, nir_trim_vector(b, best, 2),
+                               nir_frcp(b, nir_channel(b, best, 2)));
+   nir_def *res = nir_bcsel(
+      b, nir_fge_imm(b, min_barycentric(b, center), 0.0f), ij, at_best);
+
+   if (intr->def.bit_size == 16)
+      res = nir_f2f16(b, res);
+   nir_def_replace(&intr->def, res);
+   return true;
+}
+
+bool
+fd3_nir_lower_centroid(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir, lower_centroid,
+                                     nir_metadata_control_flow, NULL);
+}

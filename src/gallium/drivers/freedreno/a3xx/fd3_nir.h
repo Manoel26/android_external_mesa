@@ -44,6 +44,13 @@ enum {
    FD3_IMAGE_DEPTH,
 };
 
+/* Then the sizes of the textures with samples, the height in the upper half */
+#define FD3_MAX_MS_SIZES 16
+#define FD3_MS_SIZE_BASE_DW (FD3_IMAGE_BASE_DW + FD3_MAX_IMAGES * FD3_IMAGE_DW)
+
+bool fd3_nir_lower_centroid(struct nir_shader *nir);
+bool fd3_nir_needs_ms_size(struct nir_shader *nir);
+bool fd3_nir_lower_tex_ms(struct nir_shader *nir, uint32_t table_vec4);
 bool fd3_nir_lower_images(struct nir_shader *nir, uint32_t table_vec4);
 bool fd3_nir_needs_big_shared(struct nir_shader *nir);
 bool fd3_nir_lower_big_shared(struct nir_shader *nir, uint32_t table_vec4);

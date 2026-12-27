@@ -801,6 +801,10 @@ fd_gmem_render_tiles(struct fd_batch *batch)
         (batch->cleared & (FD_BUFFER_DEPTH | FD_BUFFER_STENCIL))))
       sysmem = false;
 
+   /* a3xx: the samples are only drawn to memory */
+   if (is_a3xx(ctx->screen) && pfb->samples > 1)
+      sysmem = true;
+
    /* Layered rendering always needs bypass. */
    for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
       struct pipe_surface *psurf = &pfb->cbufs[i];

@@ -524,22 +524,38 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
 
    emit_marker(ring, 5);
 
-   if (dirty & FD_DIRTY_SAMPLE_MASK) {
+   const uint32_t scale = fd3_raster_scale(&ctx->batch->framebuffer);
+   const bool msaa = scale > 1;
+
+   if (dirty & (FD_DIRTY_SAMPLE_MASK | FD_DIRTY_FRAMEBUFFER)) {
+      /* 4 bits for each pixel of a quad */
+      const uint32_t mask = msaa ? (ctx->sample_mask & 0xf) * 0x1111
+                                 : COND(ctx->sample_mask & 1, 0xffff);
+
       OUT_PKT0(ring, REG_A3XX_RB_MSAA_CONTROL, 1);
-      OUT_RING(ring, A3XX_RB_MSAA_CONTROL_DISABLE |
-                        A3XX_RB_MSAA_CONTROL_SAMPLES(MSAA_ONE) |
-                        A3XX_RB_MSAA_CONTROL_SAMPLE_MASK(ctx->sample_mask));
+      OUT_RING(ring, COND(!msaa, A3XX_RB_MSAA_CONTROL_DISABLE) |
+                        A3XX_RB_MSAA_CONTROL_SAMPLES(msaa ? MSAA_FOUR
+                                                          : MSAA_ONE) |
+                        A3XX_RB_MSAA_CONTROL_SAMPLE_MASK(mask));
    }
 
    if ((dirty & (FD_DIRTY_ZSA | FD_DIRTY_RASTERIZER | FD_DIRTY_PROG |
-                 FD_DIRTY_BLEND_DUAL)) &&
+                 FD_DIRTY_BLEND | FD_DIRTY_BLEND_DUAL)) &&
        !emit->binning_pass) {
       uint32_t val = fd3_zsa_stateobj(ctx->zsa)->rb_render_control |
                      fd3_blend_stateobj(ctx->blend)->rb_render_control;
 
       val |= COND(fp->frag_face, A3XX_RB_RENDER_CONTROL_FACENESS);
+      /* some quads get the x and y of the one before unless the z is asked
+       * for too: with samples, or when the shader reads textures
+       */
       val |= COND(fp->fragcoord_compmask != 0,
-                  A3XX_RB_RENDER_CONTROL_COORD_MASK(fp->fragcoord_compmask));
+                  A3XX_RB_RENDER_CONTROL_COORD_MASK(fp->fragcoord_compmask |
+                                                    0x4));
+      val |= COND(msaa && ctx->blend->alpha_to_coverage,
+                  A3XX_RB_RENDER_CONTROL_ALPHA_TO_COVERAGE);
+      val |= COND(msaa && ctx->blend->alpha_to_one,
+                  A3XX_RB_RENDER_CONTROL_ALPHA_TO_ONE);
       val |= COND(ctx->rasterizer->rasterizer_discard,
                   A3XX_RB_RENDER_CONTROL_DISABLE_COLOR_PIPE);
 
@@ -570,13 +586,15 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
                         A3XX_RB_STENCILREFMASK_BF_STENCILREF(sr->ref_value[1]));
    }
 
-   if (dirty & (FD_DIRTY_ZSA | FD_DIRTY_RASTERIZER | FD_DIRTY_PROG)) {
+   if (dirty & (FD_DIRTY_ZSA | FD_DIRTY_RASTERIZER | FD_DIRTY_PROG |
+                FD_DIRTY_BLEND)) {
       uint32_t val = fd3_zsa_stateobj(ctx->zsa)->rb_depth_control;
       if (fp->writes_pos) {
          val |= A3XX_RB_DEPTH_CONTROL_FRAG_WRITES_Z;
          val |= A3XX_RB_DEPTH_CONTROL_EARLY_Z_DISABLE;
       }
-      if (fp->no_earlyz || fp->has_kill) {
+      if (fp->no_earlyz || fp->has_kill ||
+          (msaa && ctx->blend->alpha_to_coverage)) {
          val |= A3XX_RB_DEPTH_CONTROL_EARLY_Z_DISABLE;
       }
       if (!ctx->rasterizer->depth_clip_near) {
@@ -591,7 +609,11 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
          fd3_rasterizer_stateobj(ctx->rasterizer);
 
       OUT_PKT0(ring, REG_A3XX_GRAS_SU_MODE_CONTROL, 1);
-      OUT_RING(ring, rasterizer->gras_su_mode_control);
+      OUT_RING(ring,
+               (rasterizer->gras_su_mode_control &
+                ~A3XX_GRAS_SU_MODE_CONTROL_LINEHALFWIDTH__MASK) |
+                  A3XX_GRAS_SU_MODE_CONTROL_LINEHALFWIDTH(
+                     MIN2(ctx->rasterizer->line_width * scale / 2.0f, 63.5f)));
 
       OUT_PKT0(ring, REG_A3XX_GRAS_SU_POINT_MINMAX, 2);
       OUT_RING(ring, rasterizer->gras_su_point_minmax);
@@ -700,10 +722,11 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
       }
 
       OUT_PKT0(ring, REG_A3XX_GRAS_SC_WINDOW_SCISSOR_TL, 2);
-      OUT_RING(ring, A3XX_GRAS_SC_WINDOW_SCISSOR_TL_X(minx) |
-                        A3XX_GRAS_SC_WINDOW_SCISSOR_TL_Y(miny));
-      OUT_RING(ring, A3XX_GRAS_SC_WINDOW_SCISSOR_BR_X(maxx) |
-                        A3XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(maxy));
+      OUT_RING(ring, A3XX_GRAS_SC_WINDOW_SCISSOR_TL_X(minx * scale) |
+                        A3XX_GRAS_SC_WINDOW_SCISSOR_TL_Y(miny * scale));
+      OUT_RING(ring,
+               A3XX_GRAS_SC_WINDOW_SCISSOR_BR_X((maxx + 1) * scale - 1) |
+                  A3XX_GRAS_SC_WINDOW_SCISSOR_BR_Y((maxy + 1) * scale - 1));
 
       ctx->batch->max_scissor.minx = MIN2(ctx->batch->max_scissor.minx, minx);
       ctx->batch->max_scissor.miny = MIN2(ctx->batch->max_scissor.miny, miny);
@@ -718,11 +741,11 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
 
       OUT_PKT0(ring, REG_A3XX_GRAS_CL_VPORT_XOFFSET, 6);
       OUT_RING(ring,
-               A3XX_GRAS_CL_VPORT_XOFFSET(vp->translate[0] - 0.5f));
-      OUT_RING(ring, A3XX_GRAS_CL_VPORT_XSCALE(vp->scale[0]));
+               A3XX_GRAS_CL_VPORT_XOFFSET(vp->translate[0] * scale - 0.5f));
+      OUT_RING(ring, A3XX_GRAS_CL_VPORT_XSCALE(vp->scale[0] * scale));
       OUT_RING(ring,
-               A3XX_GRAS_CL_VPORT_YOFFSET(vp->translate[1] - 0.5f));
-      OUT_RING(ring, A3XX_GRAS_CL_VPORT_YSCALE(vp->scale[1]));
+               A3XX_GRAS_CL_VPORT_YOFFSET(vp->translate[1] * scale - 0.5f));
+      OUT_RING(ring, A3XX_GRAS_CL_VPORT_YSCALE(vp->scale[1] * scale));
       OUT_RING(ring, A3XX_GRAS_CL_VPORT_ZOFFSET(vp->translate[2]));
       OUT_RING(ring, A3XX_GRAS_CL_VPORT_ZSCALE(vp->scale[2]));
    }
@@ -768,6 +791,7 @@ fd3_emit_state(struct fd_context *ctx, struct fd_ringbuffer *ring,
 
    if (!emit->skip_consts) {
       ir3_emit_vs_consts(vp, ring, ctx, emit->info, emit->indirect, emit->draw);
+      emit_ssbo_table(ctx, ring, vp);
       if (!emit->binning_pass) {
          ir3_emit_fs_consts(fp, ring, ctx);
          emit_ssbo_table(ctx, ring, fp);
@@ -916,7 +940,8 @@ emit_ssbo_table(struct fd_context *ctx, struct fd_ringbuffer *ring,
 
    const struct fd_shaderimg_stateobj *imgs = &ctx->shaderimg[v->type];
 
-   for (uint32_t i = 0; dw + FD3_IMAGE_DW <= dwords; i++, dw += FD3_IMAGE_DW) {
+   for (uint32_t i = 0; dw + FD3_IMAGE_DW <= MIN2(dwords, FD3_MS_SIZE_BASE_DW);
+        i++, dw += FD3_IMAGE_DW) {
       const struct pipe_image_view *img =
          i < FD3_MAX_IMAGES && (imgs->enabled_mask & BITFIELD_BIT(i))
             ? &imgs->si[i] : NULL;
@@ -954,6 +979,16 @@ emit_ssbo_table(struct fd_context *ctx, struct fd_ringbuffer *ring,
       OUT_RELOC(ring, rsc->bo, offset, 0, 0);
       for (uint32_t d = 1; d < FD3_IMAGE_DW; d++)
          OUT_RING(ring, desc[d]);
+   }
+
+   const struct fd_texture_stateobj *tex = &ctx->tex[v->type];
+
+   for (uint32_t i = 0; dw >= FD3_MS_SIZE_BASE_DW && dw < dwords; i++, dw++) {
+      const struct pipe_sampler_view *view =
+         i < tex->num_textures ? tex->textures[i] : NULL;
+
+      OUT_RING(ring, view ? view->texture->width0 |
+                               view->texture->height0 << 16 : 0);
    }
    for (; dw < dwords; dw++)
       OUT_RING(ring, 0);

@@ -860,7 +860,11 @@ ir3_setup_used_key(struct ir3_shader *shader)
        * on older HW.
        */
       key->msaa = shader->compiler->gen < 6 &&
-                  (info->fs.uses_sample_qualifier ||
+                  (/* see lower_frag_coord_w_ms() */
+                   (shader->compiler->gen == 3 &&
+                    BITSET_TEST(info->system_values_read,
+                                SYSTEM_VALUE_FRAG_COORD)) ||
+                   info->fs.uses_sample_qualifier ||
                    info->fs.uses_sample_shading ||
                    (BITSET_TEST(info->system_values_read,
                                 SYSTEM_VALUE_BARYCENTRIC_PERSP_CENTROID) ||

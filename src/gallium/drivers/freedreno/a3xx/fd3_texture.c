@@ -180,10 +180,25 @@ fd3_sampler_view_create(struct pipe_context *pctx, struct pipe_resource *prsc,
        */
       if (prsc->target != PIPE_BUFFER)
          so->texconst1 |= A3XX_TEX_CONST_1_PITCHALIGN(rsc->layout.pitchalign - 4);
+
+      /* The samples as texels, see fd3_nir_lower_tex_ms(). The fetches from
+       * large ones of other sizes are off by a texel at times. At least a
+       * whole tile, the shaders turn the rows and the columns of it around.
+       */
+      if (prsc->nr_samples > 1) {
+         so->texconst1 =
+            A3XX_TEX_CONST_1_WIDTH(util_next_power_of_two(
+               MAX2(prsc->width0, 4) * prsc->nr_samples)) |
+            A3XX_TEX_CONST_1_HEIGHT(
+               util_next_power_of_two(MAX2(prsc->height0, 4))) |
+            A3XX_TEX_CONST_1_PITCHALIGN(rsc->layout.pitchalign - 4 + 2);
+      }
    }
    /* when emitted, A3XX_TEX_CONST_2_INDX() must be OR'd in: */
    struct fdl_slice *slice = fd_resource_slice(rsc, lvl);
-   so->texconst2 = A3XX_TEX_CONST_2_PITCH(fd_resource_pitch(rsc, lvl));
+   /* the pitch of the tiles is of a row of them, of 4 rows of texels */
+   so->texconst2 = A3XX_TEX_CONST_2_PITCH(fd_resource_pitch(rsc, lvl)
+                                          << (prsc->nr_samples > 1 ? 2 : 0));
    switch (cso->target) {
    case PIPE_TEXTURE_1D_ARRAY:
    case PIPE_TEXTURE_2D_ARRAY:

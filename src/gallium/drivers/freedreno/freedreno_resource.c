@@ -1387,6 +1387,13 @@ fd_resource_allocate_and_resolve(struct pipe_screen *pscreen,
    enum pipe_format format = tmpl->format;
    uint32_t size;
 
+   /* TODO: draw to the larger ones in parts, the rasterizer of a3xx does not
+    * reach all of them with samples
+    */
+   if (is_a3xx(screen) && tmpl->nr_samples > 1 &&
+       MAX2(tmpl->width0, tmpl->height0) > 2048)
+      return NULL;
+
    rsc = alloc_resource_struct(pscreen, tmpl);
    if (!rsc)
       return NULL;

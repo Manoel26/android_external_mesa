@@ -96,6 +96,12 @@ emit_mrt(struct fd_ringbuffer *ring, unsigned nr_bufs,
          } else {
             stride = fd_resource_pitch(rsc, psurf->level);
             tile_mode = rsc->layout.tile_mode;
+            if (psurf->texture->nr_samples > 1) {
+               /* that of a row of tiles, of 4 rows of texels */
+               stride *= 4;
+               format = fd3_msaa_color(format);
+               swap = fd3_pipe2swap(pformat);
+            }
          }
       } else if (i < nr_bufs && bases) {
          base = bases[i];
@@ -748,8 +754,20 @@ fd3_emit_sysmem_prep(struct fd_batch *batch) assert_dt
       struct fd_resource *rsc = fd_resource(psurf->texture);
       pitch = fd_resource_pitch(rsc, psurf->level) / rsc->layout.cpp;
    }
+   if (!pitch && pfb->samples > 1 && pfb->zsbuf.texture) {
+      struct fd_resource *rsc = fd_resource(pfb->zsbuf.texture);
+      pitch = fd_resource_pitch(rsc, pfb->zsbuf.level) / rsc->layout.cpp;
+   }
 
    fd3_emit_restore(batch, ring);
+
+   const uint32_t scale = fd3_raster_scale(pfb);
+   if (scale > 1) {
+      OUT_PKT0(ring, REG_A3XX_GRAS_SC_CONTROL, 1);
+      OUT_RING(ring, A3XX_GRAS_SC_CONTROL_RENDER_MODE(RB_RENDERING_PASS) |
+                        A3XX_GRAS_SC_CONTROL_MSAA_SAMPLES(MSAA_FOUR) |
+                        A3XX_GRAS_SC_CONTROL_RASTER_MODE(0));
+   }
 
    OUT_PKT0(ring, REG_A3XX_RB_FRAME_BUFFER_DIMENSION, 1);
    OUT_RING(ring, A3XX_RB_FRAME_BUFFER_DIMENSION_WIDTH(pfb->width) |
@@ -793,8 +811,8 @@ fd3_emit_sysmem_prep(struct fd_batch *batch) assert_dt
    OUT_PKT0(ring, REG_A3XX_GRAS_SC_SCREEN_SCISSOR_TL, 2);
    OUT_RING(ring, A3XX_GRAS_SC_SCREEN_SCISSOR_TL_X(0) |
                      A3XX_GRAS_SC_SCREEN_SCISSOR_TL_Y(0));
-   OUT_RING(ring, A3XX_GRAS_SC_SCREEN_SCISSOR_BR_X(pfb->width - 1) |
-                     A3XX_GRAS_SC_SCREEN_SCISSOR_BR_Y(pfb->height - 1));
+   OUT_RING(ring, A3XX_GRAS_SC_SCREEN_SCISSOR_BR_X(pfb->width * scale - 1) |
+                     A3XX_GRAS_SC_SCREEN_SCISSOR_BR_Y(pfb->height * scale - 1));
 
    OUT_PKT0(ring, REG_A3XX_RB_MODE_CONTROL, 1);
    OUT_RING(ring, A3XX_RB_MODE_CONTROL_RENDER_MODE(RB_RENDERING_PASS) |

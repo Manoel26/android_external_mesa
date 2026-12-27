@@ -1810,6 +1810,21 @@ ir3_nir_lower_draw_id(nir_shader *shader)
                                      nir_metadata_control_flow, NULL);
 }
 
+/* With the 4 samples of a3xx the w of the hardware is 4 times what it is */
+static bool
+lower_frag_coord_w_ms(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_frag_coord)
+      return false;
+
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *coord = nir_vector_insert_imm(
+      b, &intr->def,
+      nir_fmul_imm(b, nir_channel(b, &intr->def, 3), 0.25), 3);
+   nir_def_rewrite_uses_after(&intr->def, coord);
+   return true;
+}
+
 void
 ir3_nir_lower_variant(struct ir3_shader_variant *so,
                       const struct ir3_shader_nir_options *options,
@@ -1869,6 +1884,11 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
       if (so->key.ucp_enables && !so->compiler->has_clip_cull)
          progress |= OPT(s, nir_lower_clip_fs, so->key.ucp_enables, true, true);
    }
+
+   if (so->compiler->gen == 3 && so->key.msaa &&
+       s->info.stage == MESA_SHADER_FRAGMENT)
+      progress |= OPT(s, nir_shader_intrinsics_pass, lower_frag_coord_w_ms,
+                      nir_metadata_control_flow, NULL);
 
    if (so->binning_pass) {
       if (OPT(s, lower_binning)) {

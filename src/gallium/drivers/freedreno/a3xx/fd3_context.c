@@ -20,6 +20,19 @@
 #include "fd3_texture.h"
 #include "fd3_zsa.h"
 
+/* Where the rasterizer has the samples, see fd3_raster_scale() */
+static void
+fd3_get_sample_position(struct pipe_context *pctx, unsigned sample_count,
+                        unsigned sample_index, float *out_value)
+{
+   static const uint8_t samples[4][2] = {
+      { 2, 6 }, { 10, 2 }, { 6, 14 }, { 14, 10 },
+   };
+
+   for (unsigned i = 0; i < 2; i++)
+      out_value[i] = sample_count > 1 ? samples[sample_index][i] / 16.0f : 0.5f;
+}
+
 static void
 fd3_context_destroy(struct pipe_context *pctx) in_dt
 {
@@ -79,6 +92,8 @@ fd3_context_create(struct pipe_screen *pscreen, void *priv,
    pctx = fd_context_init(&fd3_ctx->base, pscreen, priv, flags);
    if (!pctx)
       return NULL;
+
+   pctx->get_sample_position = fd3_get_sample_position;
 
    fd_hw_query_init(pctx);
 

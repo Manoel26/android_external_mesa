@@ -513,8 +513,10 @@ fd_init_screen_caps(struct fd_screen *screen)
    /* a2xx has no depth export from the pixel shader */
    caps->fragment_shader_depth = !is_a2xx(screen);
 
-   caps->texture_multisample =
    caps->image_load_formatted = is_a5xx(screen) || is_a6xx(screen);
+
+   caps->texture_multisample =
+      is_a3xx(screen) || is_a5xx(screen) || is_a6xx(screen);
 
    /* a3xx packs the texels of its storage images in the shader, which
     * takes the format of the image from its layout qualifier

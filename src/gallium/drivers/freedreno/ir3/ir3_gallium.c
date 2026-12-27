@@ -143,7 +143,8 @@ create_initial_variants(struct ir3_shader_state *hwcso,
    struct ir3_shader_key key = {
       .tessellation = IR3_TESS_NONE,
       .ucp_enables = MASK(nir->info.clip_distance_array_size),
-      .msaa = true,
+      /* on a3xx it is another shader, and few targets have samples */
+      .msaa = compiler->gen != 3,
    };
 
    switch (nir->info.stage) {
@@ -304,15 +305,19 @@ ir3_shader_state_create_from_nir(struct fd_context *ctx, nir_shader *nir,
    const bool big_shared =
       ctx->screen->gen == 3 && fd3_nir_needs_big_shared(nir);
 
+   const bool ms_size = ctx->screen->gen == 3 && fd3_nir_needs_ms_size(nir);
+   uint32_t table_vec4 = 0;
+
    if (ctx->screen->gen == 3 &&
-       (nir->info.num_ssbos || nir->info.num_images || big_shared)) {
+       (nir->info.num_ssbos || nir->info.num_images || big_shared || ms_size)) {
       /* the addresses and the sizes of the storage buffers, and of the
        * shared memory the hardware has no room for
        */
       const uint32_t entries =
          big_shared ? FD3_BIG_SHARED_ENTRY + 1 : nir->info.num_ssbos;
       const uint32_t dwords =
-         nir->info.num_images
+         ms_size ? FD3_MS_SIZE_BASE_DW + FD3_MAX_MS_SIZES
+         : nir->info.num_images
             ? FD3_IMAGE_BASE_DW + nir->info.num_images * FD3_IMAGE_DW
             : entries * FD3_SSBO_DW;
 
@@ -320,7 +325,7 @@ ir3_shader_state_create_from_nir(struct fd_context *ctx, nir_shader *nir,
                       IR3_CONST_ALLOC_DYN_DESCRIPTOR_OFFSET,
                       DIV_ROUND_UP(dwords, 4), 1);
 
-      const uint32_t table_vec4 =
+      table_vec4 =
          options.const_allocs.consts[IR3_CONST_ALLOC_DYN_DESCRIPTOR_OFFSET]
             .offset_vec4;
 
@@ -334,9 +339,13 @@ ir3_shader_state_create_from_nir(struct fd_context *ctx, nir_shader *nir,
       }
    }
 
-   /* a3xx has no gather */
-   if (ctx->screen->gen == 3)
+   /* a3xx has no gather, nor textures with samples or centroids */
+   if (ctx->screen->gen == 3) {
       NIR_PASS(_, nir, fd3_nir_lower_gather);
+      NIR_PASS(_, nir, fd3_nir_lower_tex_ms, table_vec4);
+      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+         NIR_PASS(_, nir, fd3_nir_lower_centroid);
+   }
 
    if (ctx->screen->gen == 3 && nir->info.stage == MESA_SHADER_COMPUTE) {
       NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
