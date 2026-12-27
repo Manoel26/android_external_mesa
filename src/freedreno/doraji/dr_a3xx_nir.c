@@ -2138,6 +2138,8 @@ pull_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *e2 = nir_load_const_ir3(b, 4, 32, zero, .base = entry + 4);
    nir_def *fmt = nir_channel(b, e, 3);
    nir_def *on = nir_test_mask(b, fmt, DR_A3XX_PULL_ON);
+   /* before the if: nothing may come between it and its phi */
+   nir_def *off = nir_imm_zero(b, 4, 32);
 
    nir_push_if(b, on);
 
@@ -2199,7 +2201,7 @@ pull_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *pulled = nir_vec(b, comps, 4);
 
    nir_pop_if(b, NULL);
-   pulled = nir_if_phi(b, pulled, nir_imm_zero(b, 4, 32));
+   pulled = nir_if_phi(b, pulled, off);
 
    const unsigned comp = nir_intrinsic_component(intr);
    nir_def *res = nir_channels(b, pulled,
