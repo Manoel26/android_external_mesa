@@ -25,6 +25,40 @@
 
 /* A register as CP_SET_CONSTANT names it */
 #define CP_SET_CONSTANT_0_REG(reg) ((0x4 << 16) | ((reg) - 0x2000))
+#define CP_SET_CONSTANT_0_UNK30    (1u << 30)
+
+/* What the OpenCL blob does around the dispatches of some parts only. Without
+ * it a draw soon after a dispatch hangs on A320, the VPC busy for good.
+ *
+ * The register that turns the compute mode on and off is written with bit 30
+ * of CP_SET_CONSTANT set, before the first write of the mode and at the end.
+ */
+static bool
+fd3_cs_mode_wa(const struct fd_screen *screen)
+{
+   return (screen->chip_id >> 16) == 0x0302 ||  /* A320 */
+          ((screen->chip_id >> 8) == 0x030005 &&
+           (screen->chip_id & 0xff) < 0x20);
+}
+
+/* And two bits of RBBM_CLOCK_CTL are 1 for the dispatches, 0 for the draws */
+static bool
+fd3_cs_clock_wa(const struct fd_screen *screen)
+{
+   return (screen->chip_id >> 16) == 0x0302 ||  /* A320 */
+          (screen->chip_id >> 4) == 0x0300050;  /* A305 */
+}
+
+static void
+fd3_emit_clock(struct fd_ringbuffer *ring, bool compute)
+{
+   OUT_WFI(ring);
+   OUT_PKT3(ring, CP_REG_RMW, 3);
+   OUT_RING(ring, REG_A3XX_RBBM_CLOCK_CTL);
+   OUT_RING(ring, 0xfffcffff);
+   OUT_RING(ring, compute ? 0x00010000 : 0);
+   OUT_WFI(ring);
+}
 
 /* What downstream leaves in the register after a dispatch, 0x1e000050 */
 #define FD3_HLSQ_CONTROL_0_END                                               \
@@ -95,6 +129,12 @@ fd3_launch_grid(struct fd_context *ctx,
    const bool buffer = v->instrlen <= 128;
    const uint32_t instrlen = buffer ? v->instrlen : 256;
 
+   const bool mode_wa = fd3_cs_mode_wa(ctx->screen);
+   const bool clock_wa = fd3_cs_clock_wa(ctx->screen);
+
+   if (clock_wa)
+      fd3_emit_clock(ring, true);
+
    /* CP_RUN_OPENCL hangs after constants loaded from memory that no draw used */
    OUT_PKT3(ring, CP_EVENT_WRITE, 1);
    OUT_RING(ring, HLSQ_FLUSH);
@@ -122,14 +162,22 @@ fd3_launch_grid(struct fd_context *ctx,
    for (uint32_t i = 0; i < 4; i++)
       emit_reg(ring, REG_A3XX_RB_MRT_CONTROL(i), 0);
 
+   const uint32_t control = A3XX_HLSQ_CONTROL_0_REG_FSTHREADSIZE(thrsz) |
+                            A3XX_HLSQ_CONTROL_0_REG_FSONLYTEX |
+                            A3XX_HLSQ_CONTROL_0_REG_CHUNKDISABLE |
+                            A3XX_HLSQ_CONTROL_0_REG_SPCONSTFULLUPDATE |
+                            A3XX_HLSQ_CONTROL_0_REG_TPFULLUPDATE;
+   const uint32_t control_cs = control |
+                               A3XX_HLSQ_CONTROL_0_REG_COMPUTEMODE |
+                               A3XX_HLSQ_CONTROL_0_REG_SINGLECONTEXT;
+   if (mode_wa) {
+      OUT_PKT3(ring, CP_SET_CONSTANT, 2);
+      OUT_RING(ring, CP_SET_CONSTANT_0_REG(REG_A3XX_HLSQ_CONTROL_0_REG) |
+                        CP_SET_CONSTANT_0_UNK30);
+      OUT_RING(ring, control_cs);
+   }
    OUT_PKT0(ring, REG_A3XX_HLSQ_CONTROL_0_REG, 2);
-   OUT_RING(ring, A3XX_HLSQ_CONTROL_0_REG_FSTHREADSIZE(thrsz) |
-                     A3XX_HLSQ_CONTROL_0_REG_COMPUTEMODE |
-                     A3XX_HLSQ_CONTROL_0_REG_FSONLYTEX |
-                     A3XX_HLSQ_CONTROL_0_REG_CHUNKDISABLE |
-                     A3XX_HLSQ_CONTROL_0_REG_SPCONSTFULLUPDATE |
-                     A3XX_HLSQ_CONTROL_0_REG_TPFULLUPDATE |
-                     A3XX_HLSQ_CONTROL_0_REG_SINGLECONTEXT);
+   OUT_RING(ring, control_cs);
    OUT_RING(ring, 0);
    OUT_PKT0(ring, REG_A3XX_HLSQ_FS_CONTROL_REG, 3);
    OUT_RING(ring, A3XX_HLSQ_FS_CONTROL_REG_CONSTLENGTH(constlen) |
@@ -232,13 +280,23 @@ fd3_launch_grid(struct fd_context *ctx,
     */
    emit_reg(ring, REG_A3XX_HLSQ_CL_CONTROL_0_REG, 0);
    OUT_WFI(ring);
-   emit_reg(ring, REG_A3XX_HLSQ_CONTROL_0_REG,
-            FD3_HLSQ_CONTROL_0_END | A3XX_HLSQ_CONTROL_0_REG_COMPUTEMODE);
+   if (mode_wa) {
+      OUT_PKT3(ring, CP_SET_CONSTANT, 2);
+      OUT_RING(ring, CP_SET_CONSTANT_0_REG(REG_A3XX_HLSQ_CONTROL_0_REG) |
+                        CP_SET_CONSTANT_0_UNK30);
+      OUT_RING(ring, control);
+   } else {
+      emit_reg(ring, REG_A3XX_HLSQ_CONTROL_0_REG,
+               FD3_HLSQ_CONTROL_0_END | A3XX_HLSQ_CONTROL_0_REG_COMPUTEMODE);
+      OUT_WFI(ring);
+      OUT_PKT3(ring, CP_SET_CONSTANT, 2);
+      OUT_RING(ring, CP_SET_CONSTANT_0_REG(REG_A3XX_HLSQ_CONTROL_0_REG));
+      OUT_RING(ring, FD3_HLSQ_CONTROL_0_END);
+   }
    OUT_WFI(ring);
-   OUT_PKT3(ring, CP_SET_CONSTANT, 2);
-   OUT_RING(ring, CP_SET_CONSTANT_0_REG(REG_A3XX_HLSQ_CONTROL_0_REG));
-   OUT_RING(ring, FD3_HLSQ_CONTROL_0_END);
-   OUT_WFI(ring);
+
+   if (clock_wa)
+      fd3_emit_clock(ring, false);
 
    /* the draws have these registers otherwise */
    fd_context_all_dirty(ctx);
