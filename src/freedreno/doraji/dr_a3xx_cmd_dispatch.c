@@ -13,6 +13,7 @@
 #include "dr_bo.h"
 #include "dr_buffer.h"
 #include "dr_device.h"
+#include "dr_physical_device.h"
 
 /* Constants past those of the shader for what the hardware writes at the
  * start of each workgroup and the shader does not read
@@ -21,6 +22,7 @@
 
 /* A register as CP_SET_CONSTANT names it */
 #define CP_SET_CONSTANT_0_REG(reg) ((0x4 << 16) | ((reg) - 0x2000))
+#define CP_SET_CONSTANT_0_UNK30    (1u << 30)
 
 /* What downstream leaves in the register after a dispatch, 0x1e000050 */
 #define DR_A3XX_HLSQ_CONTROL_0_END \
@@ -126,6 +128,9 @@ dr_a3xx_dispatch(struct dr_cmd_buffer *cmd, const uint32_t base[3],
       return;
    dr_a3xx_update_arrays(cmd, shader);
 
+   const struct fd_dev_id *dev_id = &cs->dev->pdev->dev_id;
+   const bool mode_wa = dr_a3xx_cs_mode_wa(dev_id);
+   const bool clock_wa = dr_a3xx_cs_clock_wa(dev_id);
    const struct ir3_shader_variant *v = shader->variant;
    const struct ir3_info *info = &v->info;
    const uint16_t *local = v->local_size;
@@ -135,6 +140,9 @@ dr_a3xx_dispatch(struct dr_cmd_buffer *cmd, const uint32_t base[3],
    /* the instructions loaded ahead, those that fit */
    const bool buffer = v->instrlen <= 128;
    const uint32_t instrlen = buffer ? v->instrlen : 256;
+
+   if (clock_wa)
+      dr_a3xx_emit_clock(cs, true);
 
    /* CP_RUN_OPENCL hangs after constants loaded from memory that no draw used */
    dr_cs_pkt3(cs, CP_EVENT_WRITE, 1);
@@ -164,14 +172,22 @@ dr_a3xx_dispatch(struct dr_cmd_buffer *cmd, const uint32_t base[3],
    for (uint32_t i = 0; i < 4; i++)
       dr_cs_reg0(cs, REG_A3XX_RB_MRT_CONTROL(i), 0);
 
+   const uint32_t control = A3XX_HLSQ_CONTROL_0_REG_FSTHREADSIZE(thrsz) |
+                            A3XX_HLSQ_CONTROL_0_REG_FSONLYTEX |
+                            A3XX_HLSQ_CONTROL_0_REG_CHUNKDISABLE |
+                            A3XX_HLSQ_CONTROL_0_REG_SPCONSTFULLUPDATE |
+                            A3XX_HLSQ_CONTROL_0_REG_TPFULLUPDATE;
+   const uint32_t control_cs = control |
+                               A3XX_HLSQ_CONTROL_0_REG_COMPUTEMODE |
+                               A3XX_HLSQ_CONTROL_0_REG_SINGLECONTEXT;
+   if (mode_wa) {
+      dr_cs_pkt3(cs, CP_SET_CONSTANT, 2);
+      dr_cs_emit(cs, CP_SET_CONSTANT_0_REG(REG_A3XX_HLSQ_CONTROL_0_REG) |
+                     CP_SET_CONSTANT_0_UNK30);
+      dr_cs_emit(cs, control_cs);
+   }
    dr_cs_pkt0(cs, REG_A3XX_HLSQ_CONTROL_0_REG, 2);
-   dr_cs_emit(cs, A3XX_HLSQ_CONTROL_0_REG_FSTHREADSIZE(thrsz) |
-                  A3XX_HLSQ_CONTROL_0_REG_COMPUTEMODE |
-                  A3XX_HLSQ_CONTROL_0_REG_FSONLYTEX |
-                  A3XX_HLSQ_CONTROL_0_REG_CHUNKDISABLE |
-                  A3XX_HLSQ_CONTROL_0_REG_SPCONSTFULLUPDATE |
-                  A3XX_HLSQ_CONTROL_0_REG_TPFULLUPDATE |
-                  A3XX_HLSQ_CONTROL_0_REG_SINGLECONTEXT);
+   dr_cs_emit(cs, control_cs);
    dr_cs_emit(cs, 0);
    dr_cs_pkt0(cs, REG_A3XX_HLSQ_FS_CONTROL_REG, 3);
    dr_cs_emit(cs, A3XX_HLSQ_FS_CONTROL_REG_CONSTLENGTH(constlen) |
@@ -281,13 +297,24 @@ dr_a3xx_dispatch(struct dr_cmd_buffer *cmd, const uint32_t base[3],
     */
    dr_cs_reg0(cs, REG_A3XX_HLSQ_CL_CONTROL_0_REG, 0);
    dr_a3xx_wfi(cs);
-   dr_cs_reg0(cs, REG_A3XX_HLSQ_CONTROL_0_REG,
-              DR_A3XX_HLSQ_CONTROL_0_END | A3XX_HLSQ_CONTROL_0_REG_COMPUTEMODE);
+   if (mode_wa) {
+      dr_cs_pkt3(cs, CP_SET_CONSTANT, 2);
+      dr_cs_emit(cs, CP_SET_CONSTANT_0_REG(REG_A3XX_HLSQ_CONTROL_0_REG) |
+                     CP_SET_CONSTANT_0_UNK30);
+      dr_cs_emit(cs, control);
+   } else {
+      dr_cs_reg0(cs, REG_A3XX_HLSQ_CONTROL_0_REG,
+                 DR_A3XX_HLSQ_CONTROL_0_END |
+                 A3XX_HLSQ_CONTROL_0_REG_COMPUTEMODE);
+      dr_a3xx_wfi(cs);
+      dr_cs_pkt3(cs, CP_SET_CONSTANT, 2);
+      dr_cs_emit(cs, CP_SET_CONSTANT_0_REG(REG_A3XX_HLSQ_CONTROL_0_REG));
+      dr_cs_emit(cs, DR_A3XX_HLSQ_CONTROL_0_END);
+   }
    dr_a3xx_wfi(cs);
-   dr_cs_pkt3(cs, CP_SET_CONSTANT, 2);
-   dr_cs_emit(cs, CP_SET_CONSTANT_0_REG(REG_A3XX_HLSQ_CONTROL_0_REG));
-   dr_cs_emit(cs, DR_A3XX_HLSQ_CONTROL_0_END);
-   dr_a3xx_wfi(cs);
+
+   if (clock_wa)
+      dr_a3xx_emit_clock(cs, false);
 
    /* the draws have these registers otherwise */
    cmd->state.dirty = DR_DIRTY_ALL;

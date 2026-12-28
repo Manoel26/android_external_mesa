@@ -13,6 +13,7 @@
 #include "dr_buffer.h"
 #include "dr_cmd_buffer.h"
 #include "dr_device.h"
+#include "dr_physical_device.h"
 
 /* the dwords of a CP_MEM_WRITE */
 #define DR_A3XX_MEM_WRITE_MAX_DW 64
@@ -49,6 +50,10 @@ dr_a3xx_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    cmd->vk.dynamic_graphics_state.ms.sample_locations = &cmd->state.sl;
 
    if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      /* the kernel leaves the bits set, and the GL driver clears them */
+      if (dr_a3xx_cs_clock_wa(&cmd->cs.dev->pdev->dev_id))
+         dr_a3xx_emit_clock(&cmd->cs, false);
+
       dr_a3xx_wfi(&cmd->cs);
       dr_cs_pkt3(&cmd->cs, CP_INVALIDATE_STATE, 1);
       dr_cs_emit(&cmd->cs, 0x7fff);

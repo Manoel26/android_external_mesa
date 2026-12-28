@@ -61,6 +61,39 @@ dr_a3xx_wfi(struct dr_cs *cs)
    dr_cs_emit(cs, 0);
 }
 
+/* What the OpenCL blob does around the dispatches of some parts only. Without
+ * it a draw soon after a dispatch hangs on A320, the VPC busy for good: the
+ * dispatch may be of a shader that has nothing but its end.
+ *
+ * The register that turns the compute mode on and off is written with bit 30
+ * of CP_SET_CONSTANT set, before the first write of the mode and at the end.
+ */
+static inline bool
+dr_a3xx_cs_mode_wa(const struct fd_dev_id *id)
+{
+   return (id->chip_id >> 16) == 0x0302 ||  /* A320 */
+          ((id->chip_id >> 8) == 0x030005 && (id->chip_id & 0xff) < 0x20);
+}
+
+/* And two bits of RBBM_CLOCK_CTL are 1 for the dispatches, 0 for the draws */
+static inline bool
+dr_a3xx_cs_clock_wa(const struct fd_dev_id *id)
+{
+   return (id->chip_id >> 16) == 0x0302 ||  /* A320 */
+          (id->chip_id >> 4) == 0x0300050;  /* A305 */
+}
+
+static inline void
+dr_a3xx_emit_clock(struct dr_cs *cs, bool compute)
+{
+   dr_a3xx_wfi(cs);
+   dr_cs_pkt3(cs, CP_REG_RMW, 3);
+   dr_cs_emit(cs, REG_A3XX_RBBM_CLOCK_CTL);
+   dr_cs_emit(cs, 0xfffcffff);
+   dr_cs_emit(cs, compute ? 0x00010000 : 0);
+   dr_a3xx_wfi(cs);
+}
+
 static inline void
 dr_a3xx_emit_fs_tex_offset(struct dr_cs *cs, uint32_t first)
 {
