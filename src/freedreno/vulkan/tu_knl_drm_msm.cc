@@ -1652,6 +1652,18 @@ tu_knl_drm_msm_load(struct tu_instance *instance,
    device->has_set_iova = !tu_drm_get_va_prop(device, &device->va_start,
                                               &device->va_size);
    device->has_lazy_bos = device->has_set_iova;
+
+   /* vm_bind mode allocates iovas in userspace and needs the kernel VA
+    * range (va_start/va_size) for that.  Kernels without per-process
+    * pgtables (e.g. a5xx GPUs lacking create_private_vm) may still accept
+    * MSM_PARAM_EN_VM_BIND but fail MSM_PARAM_VA_START/VA_SIZE, which would
+    * leave us mapping into the shared global VM with no way to allocate
+    * iovas.  Fall back to the legacy kernel-managed iova path there.
+    */
+   if (device->has_vm_bind && !device->has_set_iova) {
+      device->has_vm_bind = false;
+      device->has_sparse = false;
+   }
    device->has_raytracing = tu_drm_get_raytracing(device);
    device->has_sparse_prr = tu_drm_get_prr(device);
 
