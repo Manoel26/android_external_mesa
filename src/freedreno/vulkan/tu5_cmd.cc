@@ -1302,6 +1302,11 @@ tu5_group_begin(struct tu_cmd_buffer *cmd, struct tu_cs *scratch,
    tu_cs_init_external(scratch, cmd->device, buf,
                        buf + TU5_GROUP_SCRATCH_DWORDS, 0, false);
    tu_cs_begin(scratch);
+   /* tu_cs_init_external() leaves reserved_end at start; reserve the whole
+    * external buffer so tu_cs_reserve() sees reserved_end == end, matching
+    * what tu_cs_draw_state() and tu_cs_begin_sub_stream_aligned() do.
+    */
+   tu_cs_reserve_space(scratch, TU5_GROUP_SCRATCH_DWORDS);
 }
 
 static void
